@@ -1,78 +1,63 @@
 import { memo } from 'react';
-import { History, Clock, X, Trash2, Link } from 'lucide-react';
-import { useTheme } from '../hooks.jsx';
-import { Pill, cx } from '../ui-components.jsx';
+import { Clock, X, Trash2 } from 'lucide-react';
+import { useTheme } from '../contexts';
+import { cx } from '../utils';
 import { TABS } from '../store';
 
-const ICON_MAP = { Link, Type: Link, UserSquare2: Link, Mail: Link, Wifi: Link, Calendar: Link, Bitcoin: Link, Smartphone: Link, Layers: Link };
 
 export const HistoryDrawer = memo(function HistoryDrawer({ open, onClose, history, onRestore, onClear }) {
-  const { isDark, glass, borderSoft, textDim, textMuted } = useTheme();
+  const { textMuted } = useTheme();
 
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-40 flex justify-end toast-in">
-      <div className="absolute inset-0 bg-black/40 backdrop-blur-sm" onClick={onClose} />
-      <div className={cx('relative w-full max-w-sm h-full border-l overflow-y-auto shadow-2xl',
-        isDark ? 'bg-[#07081a] border-white/10' : 'bg-white border-slate-300')}>
-        <div className={cx('sticky top-0 flex items-center justify-between px-6 py-4 border-b backdrop-blur-xl',
-          isDark ? 'bg-[#07081a]/90 border-white/10' : 'bg-white border-slate-300')}>
-          <div className="flex items-center gap-2">
-            <History size={16} className={isDark ? 'text-indigo-400' : 'text-indigo-600'} />
-            <h3 className="text-base font-semibold">History</h3>
-            <Pill tone="idle">{history.length}</Pill>
-          </div>
+    <div className="fixed inset-0 z-40 flex justify-end" role="dialog" aria-modal="true" aria-label="History">
+      <div className="absolute inset-0 bg-ink/40" onClick={onClose} />
+      <div className="relative w-full max-w-sm h-full border-l border-line bg-surface overflow-y-auto">
+        <div className="sticky top-0 flex items-center justify-between px-5 py-4 border-b border-line bg-surface">
+          <h3 className="text-[17px] font-semibold">History <span className="text-faint font-normal tabular">{history.length}</span></h3>
           <div className="flex items-center gap-1">
             {history.length > 0 && (
-              <button onClick={onClear} className={cx('p-2 rounded-lg transition', textMuted,
-                isDark ? 'hover:bg-white/5' : 'hover:bg-slate-100')} aria-label="Clear history">
-                <Trash2 size={14} />
+              <button onClick={onClear} className="px-2.5 py-1.5 rounded-lg text-[13px] text-muted hover:text-bad hover:bg-sunken transition-colors flex items-center gap-1.5" aria-label="Clear history">
+                <Trash2 size={14} /> Clear
               </button>
             )}
-            <button onClick={onClose} className={cx('p-2 rounded-lg transition', textMuted,
-              isDark ? 'hover:bg-white/5' : 'hover:bg-slate-100')} aria-label="Close history">
-              <X size={16} />
+            <button onClick={onClose} className="p-2 rounded-lg text-muted hover:text-ink hover:bg-sunken transition-colors" aria-label="Close history">
+              <X size={17} />
             </button>
           </div>
         </div>
 
-        <div className="p-6 space-y-3">
+        <div className="p-3">
           {history.length === 0 ? (
-            <div className={cx('text-center py-12 text-sm', textMuted)}>
-              <Clock size={32} className="mx-auto mb-3 opacity-40" />
-              <p>No history yet.</p>
-              <p className={cx('text-xs mt-1', textDim)}>Generated codes appear here for quick restore.</p>
+            <div className={cx('text-center py-16 px-6 text-sm', textMuted)}>
+              <Clock size={28} className="mx-auto mb-3 text-faint" />
+              <p className="font-medium text-ink">Nothing here yet</p>
+              <p className="mt-1">Codes you download or copy are saved here, on this device only.</p>
             </div>
           ) : (
-            history.map((item) => {
-              const ItemIcon = ICON_MAP[TABS.find(t => t.id === item.tab)?.icon] || Link;
-              return (
-                <button
-                  key={item.id}
-                  onClick={() => { onRestore(item); onClose(); }}
-                  className={cx('w-full p-3 rounded-2xl border text-left transition hover:scale-[1.01] hover:border-indigo-500/40', glass)}
-                >
-                  <div className="flex items-start gap-3">
-                    <div className="w-12 h-12 rounded-lg shrink-0 flex items-center justify-center shadow-inner"
-                      style={{ background: `linear-gradient(135deg, ${item.design.dotsColor}, ${item.design.dotsColor2})` }}>
-                      <ItemIcon size={18} className="text-white" />
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center gap-2 mb-0.5">
-                        <span className="text-xs font-semibold capitalize">{item.tab}</span>
-                        <span className={cx('text-[10px] font-mono', textDim)}>
+            <ul className="divide-y divide-line">
+              {history.map((item) => (
+                <li key={item.id}>
+                  <button
+                    onClick={() => { onRestore(item); onClose(); }}
+                    className="w-full px-2 py-3 rounded-lg text-left hover:bg-sunken transition-colors flex items-start gap-3"
+                  >
+                    <span className="w-10 h-10 rounded-md shrink-0 border border-line" aria-hidden="true"
+                      style={{ background: item.design.isGradient ? `linear-gradient(135deg, ${item.design.dotsColor}, ${item.design.dotsColor2})` : item.design.dotsColor }} />
+                    <span className="flex-1 min-w-0">
+                      <span className="flex items-baseline justify-between gap-2">
+                        <span className="text-sm font-medium">{TABS.find(t => t.id === item.tab)?.label || item.tab}</span>
+                        <span className="text-xs tabular text-faint">
                           {new Date(item.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                         </span>
-                      </div>
-                      <p className={cx('text-xs font-mono truncate', textMuted)}>
-                        {item.data.length > 50 ? item.data.slice(0, 50) + '…' : item.data}
-                      </p>
-                    </div>
-                  </div>
-                </button>
-              );
-            })
+                      </span>
+                      <span dir="auto" className="block text-[13px] truncate text-muted">{item.data}</span>
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
           )}
         </div>
       </div>

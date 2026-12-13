@@ -1,37 +1,39 @@
-import { memo, useState, useRef, useEffect } from 'react';
-import { ScanLine, Download, Copy, Check, AlertCircle, Loader2, ChevronDown, FileImage, Layers, Share2 } from 'lucide-react';
-import { useTheme, useAutoScale, useScanTest } from '../hooks';
+import { memo, useState, useRef, useEffect, useMemo } from 'react';
+import { Download, Copy, Check, AlertCircle, Loader2, ChevronDown, FileImage, ShieldCheck } from 'lucide-react';
+import { useAutoScale, useScanTest } from '../hooks';
 import { getContrastRatio } from '../constants';
 import { PrintSimulator } from './PrintSimulator';
-import { cx } from '../ui-components';
+import { cx } from '../utils';
+import { getFrameLayout, frameOnlySvgInner } from '../frame';
 
 const PREVIEW_SIZE = 280;
 
+/* Draws the "scan me" frame with the same layout the exports use, and places the
+   live QR canvas (children) in the QR slot. */
 const PreviewFrame = memo(function PreviewFrame({ children, design }) {
-  const showLabel = design.frameText && design.frameText.trim().length > 0;
+  const layout = useMemo(() => getFrameLayout(design, 1000), [design]);
+  const k = PREVIEW_SIZE / layout.width;
+  const framed = layout.shapes.length > 0 || layout.text;
+  const svgMarkup = useMemo(() => frameOnlySvgInner(layout), [layout]);
 
   return (
-    <div className="relative mx-auto" style={{ width: PREVIEW_SIZE, height: showLabel ? PREVIEW_SIZE + 44 : PREVIEW_SIZE }}>
-      <span className="absolute -top-2 -left-2 w-5 h-5 border-t-2 border-l-2 border-indigo-500/60 rounded-tl" />
-      <span className="absolute -top-2 -right-2 w-5 h-5 border-t-2 border-r-2 border-indigo-500/60 rounded-tr" />
-      <span className="absolute -bottom-2 -left-2 w-5 h-5 border-b-2 border-l-2 border-pink-500/60 rounded-bl"
-        style={{ bottom: showLabel ? '42px' : '-8px' }} />
-      <span className="absolute -bottom-2 -right-2 w-5 h-5 border-b-2 border-r-2 border-pink-500/60 rounded-br"
-        style={{ bottom: showLabel ? '42px' : '-8px' }} />
-      {children}
-      {showLabel && (
-        <div className="absolute left-0 right-0 bottom-0 flex items-center justify-center">
-          <div className="bg-gradient-to-r from-indigo-500 to-pink-500 text-white px-6 py-2 rounded-full text-[11px] font-mono font-bold tracking-[0.2em] uppercase shadow-lg shadow-indigo-500/30">
-            {design.frameText}
-          </div>
-        </div>
+    <div className="relative mx-auto" style={{ width: PREVIEW_SIZE, height: layout.height * k }}>
+      {framed && (
+        <svg className="absolute inset-0" width={PREVIEW_SIZE} height={layout.height * k}
+          viewBox={`0 0 ${layout.width} ${layout.height}`} aria-hidden="true"
+          dangerouslySetInnerHTML={{ __html: svgMarkup }} />
       )}
+      <div className="absolute" style={{
+        left: layout.qr.x * k, top: layout.qr.y * k,
+        width: layout.qr.size * k, height: layout.qr.size * k,
+      }}>
+        {children}
+      </div>
     </div>
   );
 });
 
 export const PreviewPanel = memo(function PreviewPanel({ design, qrData, validation, scriptState, qrRef, onDownload, onCopy, copyState, bufferSize = 800, hashPrefix = '00000000', onVerifyOpen }) {
-  const { isDark, glass, glassSoft, borderSoft, textDim, textMuted } = useTheme();
   const [exportMenu, setExportMenu] = useState(false);
   const menuRef = useRef(null);
   const containerRef = useRef(null);
@@ -45,49 +47,48 @@ export const PreviewPanel = memo(function PreviewPanel({ design, qrData, validat
   }, []);
 
   const showInvalid = scriptState === 'ready' && validation.state === 'invalid';
-  const showScan = scriptState === 'ready' && !showInvalid;
 
   const currentBuffer = bufferSize || Math.max(800, (design.size || 300) * 2);
   const { scale: autoScale } = useAutoScale(containerRef, currentBuffer, currentBuffer);
   const scale = autoScale || (PREVIEW_SIZE / currentBuffer);
 
   // Requirement: Live Scan-Test Badge with BarcodeDetector & jsQR fallback
-  const scanStatus = useScanTest(qrRef, [design.size, design.logoUrl, design.dotsColor, design.backgroundColor, qrData]);
+  // Re-scan whenever anything that changes the drawn code changes
+  const scanKey = useMemo(() => JSON.stringify([design, qrData]), [design, qrData]);
+  const scanStatus = useScanTest(qrRef, scanKey);
 
-  // Requirement: WCAG Contrast Ratio Calculation
+  // WCAG contrast between dots and background
   const bg = design.backgroundColor === 'transparent' ? '#FFFFFF' : design.backgroundColor;
   const contrastRatio = getContrastRatio(design.dotsColor, bg);
-  const contrastBadgeColor = contrastRatio >= 7
-    ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
-    : contrastRatio >= 4.5
-      ? 'bg-amber-500/10 text-amber-400 border-amber-500/20'
-      : 'bg-red-500/10 text-red-400 border-red-500/20';
-  const contrastIcon = contrastRatio >= 7 ? '✅' : contrastRatio >= 4.5 ? '⚠️' : '❌';
+  const contrastTone = contrastRatio >= 7 ? 'text-ok' : contrastRatio >= 4.5 ? 'text-warn' : 'text-bad';
+  const contrastWord = contrastRatio >= 7 ? 'strong' : contrastRatio >= 4.5 ? 'fair' : 'too low';
 
-  const rasterResText = `PNG/JPEG/WebP: Export at ${design.size * 2} × ${design.size * 2} px (2× Ultra HD)`;
-  const svgResText = `SVG: infinite vector scaling (at ${design.size} pt)`;
+  // Raster exports use the live canvas buffer; 300 dpi is the usual print resolution
+  const printCm = ((currentBuffer / 300) * 2.54).toFixed(1);
+  const cropTone = scanStatus === 'success' ? 'border-ok' : 'border-[var(--crop)]';
+
+  const exportOptions = [
+    { ext: 'png', label: 'PNG', hint: `${currentBuffer} px, transparent background` },
+    { ext: 'svg', label: 'SVG', hint: 'Vector, sharp at any size' },
+    { ext: 'jpeg', label: 'JPEG', hint: `${currentBuffer} px, smaller file` },
+    { ext: 'webp', label: 'WebP', hint: `${currentBuffer} px, for websites` },
+  ];
 
   return (
-    <>
-      <div className={cx('rounded-3xl border grain overflow-hidden', glass)}>
-        <div className={cx('px-6 py-4 flex items-center justify-between border-b', borderSoft)}>
-          <div className="flex items-center gap-2">
-            <ScanLine size={14} className={isDark ? 'text-indigo-400' : 'text-indigo-600'} />
-            <span className="text-[10px] font-mono uppercase tracking-[0.2em]">Live Preview</span>
-          </div>
-          <div className="flex items-center gap-2">
-            <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-indigo-500/10 text-indigo-400 border border-indigo-500/20">
-              #{hashPrefix}
-            </span>
-            <span className={cx('text-[10px] font-mono', textDim)}>
-              ECC H
-            </span>
-          </div>
-        </div>
+    <div className="rounded-[14px] border border-line bg-surface">
+      <div className="px-3 sm:px-5 pt-4 pb-3 flex items-baseline justify-between">
+        <h3 className="text-[15px] font-semibold">Proof</h3>
+        <span className="text-xs tabular text-faint" title="File name and fingerprint of this content">qr-{hashPrefix}</span>
+      </div>
 
-        <div className="p-6">
+      {/* Proof sheet: the code with printer crop marks; they turn green once the scan check passes */}
+      <div className="mx-3 sm:mx-5 rounded-lg bg-sunken border border-line py-6 sm:py-8 flex justify-center">
+        <div className="relative p-[10px] sm:p-[14px]">
+          {['top-0 left-0 border-t border-l', 'top-0 right-0 border-t border-r', 'bottom-0 left-0 border-b border-l', 'bottom-0 right-0 border-b border-r'].map((pos) => (
+            <span key={pos} aria-hidden="true" className={cx('absolute w-3 h-3 transition-colors', pos, cropTone)} />
+          ))}
           <PreviewFrame design={design}>
-            <div ref={containerRef} className="relative rounded-2xl overflow-hidden shadow-2xl mx-auto w-full" style={{ height: PREVIEW_SIZE }}>
+            <div ref={containerRef} className="relative overflow-hidden w-full h-full">
               <div
                 ref={qrRef}
                 id="preview-qr-container"
@@ -101,149 +102,110 @@ export const PreviewPanel = memo(function PreviewPanel({ design, qrData, validat
                 }}
               />
             </div>
-            {showScan && (
-              <div className="absolute inset-0 overflow-hidden rounded-2xl pointer-events-none"
-                style={{ height: PREVIEW_SIZE }}>
-                <div className="qr-scanline" style={{ '--scan-height': `${PREVIEW_SIZE + 8}px` }} />
-              </div>
-            )}
             {scriptState !== 'ready' && (
-              <div className={cx('absolute inset-0 flex flex-col items-center justify-center rounded-2xl backdrop-blur',
-                isDark ? 'bg-[#07081a]/85' : 'bg-white/95')}
-                style={{ height: PREVIEW_SIZE }}>
+              <div className="absolute inset-0 flex flex-col items-center justify-center bg-surface/95 text-center px-6">
                 {scriptState === 'loading' ? (
                   <>
-                    <Loader2 size={28} className={cx('animate-spin mb-3', isDark ? 'text-indigo-400' : 'text-indigo-600')} />
-                    <span className={cx('text-[10px] font-mono uppercase tracking-[0.2em]', isDark ? 'text-slate-300' : 'text-slate-700')}>Loading engine…</span>
+                    <Loader2 size={22} className="animate-spin mb-2 text-muted" />
+                    <span className="text-[13px] text-muted">Loading the QR engine…</span>
                   </>
                 ) : (
                   <>
-                    <AlertCircle size={28} className={cx('mb-3', isDark ? 'text-red-400' : 'text-red-600')} />
-                    <span className={cx('text-[10px] font-mono uppercase tracking-[0.2em]', isDark ? 'text-red-400' : 'text-red-600')}>CDN unreachable</span>
-                    <button onClick={() => window.location.reload()} className={cx('mt-3 text-xs underline', isDark ? 'text-indigo-400' : 'text-indigo-600')}>Retry</button>
+                    <AlertCircle size={22} className="mb-2 text-bad" />
+                    <span className="text-[13px] text-bad">The QR engine couldn’t load. Check your connection.</span>
+                    <button onClick={() => window.location.reload()} className="mt-2 text-[13px] font-medium text-accent underline underline-offset-2">Reload</button>
                   </>
                 )}
               </div>
             )}
             {showInvalid && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center rounded-2xl bg-black/60 backdrop-blur-sm"
-                style={{ height: PREVIEW_SIZE }}>
-                <AlertCircle size={24} className="text-red-400 mb-2" />
-                <span className="text-[10px] font-mono uppercase tracking-[0.2em] text-red-300 text-center px-4">
-                  {validation.message}
-                </span>
+              <div className="absolute inset-0 flex flex-col items-center justify-center bg-surface/95 text-center px-6">
+                <AlertCircle size={22} className="text-bad mb-2" />
+                <span className="text-[13px] text-bad">{validation.message}</span>
               </div>
             )}
           </PreviewFrame>
-
-          <div className="mt-5 space-y-1 text-center">
-            <div className={cx('text-[11px] font-mono font-medium', isDark ? 'text-slate-300' : 'text-slate-700')}>
-              {rasterResText}
-            </div>
-            <div className={cx('text-[10px] font-mono opacity-60', textDim)}>
-              {svgResText}
-            </div>
-
-            {/* Live Scan-Test & Contrast Badges */}
-            <div className="pt-2 flex flex-wrap items-center justify-center gap-2">
-              {scanStatus === 'success' && (
-                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 shadow-sm toast-in">
-                  <span>✅</span> Scannable – ready to print
-                </span>
-              )}
-              {scanStatus === 'warning' && (
-                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold bg-amber-500/10 text-amber-400 border border-amber-500/20 shadow-sm toast-in">
-                  <span>⚠️</span> Could not verify – test with phone camera
-                </span>
-              )}
-              {scanStatus === null && (
-                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium text-slate-400 bg-white/5 border border-white/10">
-                  <Loader2 size={12} className="animate-spin text-indigo-400" /> Checking scannability…
-                </span>
-              )}
-
-              <span className={cx("inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold border shadow-sm toast-in", contrastBadgeColor)}>
-                <span>{contrastIcon}</span> Contrast: {contrastRatio.toFixed(1)}:1
-              </span>
-            </div>
-          </div>
-
-          <div className="mt-5 grid grid-cols-1 gap-2.5">
-            <div className="relative" ref={menuRef}>
-              <button
-                onClick={() => setExportMenu(v => !v)}
-                disabled={scriptState !== 'ready'}
-                className="w-full h-12 rounded-xl font-semibold text-sm overflow-hidden bg-gradient-to-r from-indigo-500 to-pink-500 text-white shadow-lg shadow-indigo-500/30 disabled:opacity-50 disabled:cursor-not-allowed hover:shadow-pink-500/40 transition-all"
-              >
-                <span className="flex items-center justify-center gap-2">
-                  <Download size={16} /> Download ({`qr-${hashPrefix}`})
-                  <ChevronDown size={14} className={cx('transition-transform', exportMenu && 'rotate-180')} />
-                </span>
-              </button>
-              {exportMenu && (
-                <div className={cx('absolute left-0 right-0 top-full mt-2 rounded-xl border shadow-2xl overflow-hidden z-10 toast-in',
-                  isDark ? 'bg-[#0d1028] border-white/10' : 'bg-white border-slate-200')}>
-                  {[
-                    { ext: 'png', label: 'PNG', hint: `${design.size * 2}px · 2× Ultra HD` },
-                    { ext: 'svg', label: 'SVG', hint: `Infinite vector (${design.size}pt)` },
-                    { ext: 'jpeg', label: 'JPEG', hint: `${design.size * 2}px · Compact` },
-                    { ext: 'webp', label: 'WebP', hint: `${design.size * 2}px · Web` },
-                  ].map(opt => (
-                    <button
-                      key={opt.ext}
-                      onClick={() => { onDownload(opt.ext); setExportMenu(false); }}
-                      className={cx('w-full px-4 py-3 flex items-center justify-between text-left text-sm transition',
-                        isDark ? 'hover:bg-white/5' : 'hover:bg-slate-100')}
-                    >
-                      <div className="flex items-center gap-3">
-                        <FileImage size={15} className={isDark ? 'text-indigo-400' : 'text-indigo-600'} />
-                        <span className="font-medium">{opt.label}</span>
-                      </div>
-                      <span className={cx('text-[10px] font-mono', textDim)}>{opt.hint}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                onClick={onCopy}
-                disabled={scriptState !== 'ready' || copyState === 'copying'}
-                className={cx('h-11 rounded-xl font-medium text-xs border flex items-center justify-center gap-1.5 transition disabled:opacity-50',
-                  copyState === 'copied' ? (isDark ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300' : 'border-emerald-500 bg-emerald-50 text-emerald-700')
-                    : copyState === 'error' ? (isDark ? 'border-red-500/40 bg-red-500/10 text-red-300' : 'border-red-500 bg-red-50 text-red-700')
-                      : (isDark ? cx(borderSoft, 'hover:bg-white/5') : 'bg-white border-slate-300 text-slate-700 hover:border-slate-400 hover:bg-slate-50')
-                )}
-              >
-                {copyState === 'copying' && <><Loader2 size={14} className="animate-spin" /> Copying</>}
-                {copyState === 'copied' && <><Check size={14} /> Copied</>}
-                {copyState === 'error' && <><AlertCircle size={14} /> Failed</>}
-                {copyState === 'idle' && <><Copy size={14} /> Copy</>}
-              </button>
-
-              <button
-                onClick={onVerifyOpen}
-                className={cx('h-11 rounded-xl font-medium text-xs border flex items-center justify-center gap-1.5 transition',
-                  isDark ? cx(borderSoft, 'hover:bg-white/5 text-indigo-300') : 'bg-white border-slate-300 text-indigo-600 hover:border-slate-400 hover:bg-slate-50')}>
-                <Check size={14} /> Verify Hash
-              </button>
-            </div>
-
-            <PrintSimulator mainCanvasRef={qrRef} />
-          </div>
         </div>
       </div>
 
-      <div className={cx('rounded-2xl border p-4 flex items-center gap-3', glass)}>
-        <div className={cx('p-2 rounded-xl', isDark ? 'bg-white/5' : 'bg-indigo-50 border border-indigo-100')}>
-          <Share2 size={16} className="text-indigo-500" />
+      <dl className="mx-3 sm:mx-5 mt-4 grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-[13px]">
+        <dt className="text-muted">Scan check</dt>
+        <dd aria-live="polite" className="flex items-center gap-1.5">
+          {scanStatus === 'success' && <><Check size={14} className="text-ok" /><span className="text-ok font-medium">Reads correctly</span></>}
+          {scanStatus === 'warning' && <><AlertCircle size={14} className="text-warn" /><span className="text-warn font-medium">Couldn’t confirm. Test it with your phone camera.</span></>}
+          {scanStatus === null && <><Loader2 size={14} className="animate-spin text-faint" /><span className="text-muted">Checking…</span></>}
+        </dd>
+        <dt className="text-muted">Contrast</dt>
+        <dd className={cx('tabular', contrastTone)}>{contrastRatio.toFixed(1)} : 1, {contrastWord}</dd>
+        <dt className="text-muted">Print size</dt>
+        <dd className="tabular">{printCm} cm wide at 300 dpi</dd>
+        <dt className="text-muted">Error correction</dt>
+        <dd>{design.logoUrl ? 'High, to make room for the logo' : 'Medium'}</dd>
+      </dl>
+
+      <div className="p-3 sm:p-5 pt-5 space-y-2">
+        <div className="relative" ref={menuRef}>
+          <div className="flex">
+            <button
+              onClick={() => onDownload('png')}
+              disabled={scriptState !== 'ready'}
+              className="flex-1 h-11 rounded-l-lg bg-accent text-on-accent font-semibold text-[15px] hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed transition-colors flex items-center justify-center gap-2"
+            >
+              <Download size={17} /> Download PNG
+            </button>
+            <button
+              onClick={() => setExportMenu(v => !v)}
+              disabled={scriptState !== 'ready'}
+              aria-label="Other formats"
+              aria-expanded={exportMenu}
+              className="h-11 w-11 rounded-r-lg bg-accent text-on-accent border-l border-on-accent/25 hover:bg-accent-hover disabled:opacity-50 transition-colors flex items-center justify-center"
+            >
+              <ChevronDown size={16} className={cx('transition-transform', exportMenu && 'rotate-180')} />
+            </button>
+          </div>
+          {exportMenu && (
+            <div role="menu" className="absolute left-0 right-0 top-full mt-1.5 rounded-lg border border-line bg-surface overflow-hidden z-10 shadow-[0_8px_24px_-8px_rgba(28,34,48,0.25)]">
+              {exportOptions.map(opt => (
+                <button
+                  key={opt.ext}
+                  role="menuitem"
+                  onClick={() => { onDownload(opt.ext); setExportMenu(false); }}
+                  className="w-full px-4 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-sunken transition-colors"
+                >
+                  <span className="flex items-center gap-2.5 text-sm font-medium">
+                    <FileImage size={15} className="text-muted" /> {opt.label}
+                  </span>
+                  <span className="text-xs text-faint">{opt.hint}</span>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
-        <div className="flex-1 min-w-0">
-          <p className="text-xs font-medium">Resolution {design.size}×{design.size} · ECC High</p>
-          <p className={cx('text-[10px] font-mono uppercase tracking-wider', textDim)}>Canvas 2D · SVG 1.1</p>
+
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            onClick={onCopy}
+            disabled={scriptState !== 'ready' || copyState === 'copying'}
+            className={cx('h-10 rounded-lg border text-[13px] font-medium flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50',
+              copyState === 'copied' ? 'border-ok/40 text-ok'
+                : copyState === 'error' ? 'border-bad/40 text-bad'
+                  : 'border-line text-ink hover:border-line-strong hover:bg-sunken')}
+          >
+            {copyState === 'copying' && <><Loader2 size={14} className="animate-spin" /> Copying</>}
+            {copyState === 'copied' && <><Check size={14} /> Copied</>}
+            {copyState === 'error' && <><AlertCircle size={14} /> Copy failed</>}
+            {copyState === 'idle' && <><Copy size={14} /> Copy image</>}
+          </button>
+          <button
+            onClick={onVerifyOpen}
+            className="h-10 rounded-lg border border-line text-[13px] font-medium text-ink hover:border-line-strong hover:bg-sunken transition-colors flex items-center justify-center gap-1.5"
+          >
+            <ShieldCheck size={14} /> Verify a scan
+          </button>
         </div>
+
+        <PrintSimulator mainCanvasRef={qrRef} />
       </div>
-    </>
+    </div>
   );
 });

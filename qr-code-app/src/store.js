@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import { immer } from 'zustand/middleware/immer';
+import { mergeKnown, clearLegacyAvatars } from './constants.js';
 
 /* ─────────────────────────────────────────────────────────────────────────
    DEFAULTS
@@ -10,7 +11,7 @@ export const DEFAULT_INPUTS = {
   url: 'https://qr-architect.ai',
   text: '',
   socialName: '', socialBio: '', socialFacebook: '', socialWhatsapp: '',
-  socialInstagram: '', socialTwitter: '', socialLinkedin: '', socialYoutube: '', socialAvatar: '',
+  socialInstagram: '', socialTwitter: '', socialLinkedin: '', socialYoutube: '', socialAvatarUrl: '',
   email: '', subject: '', body: '',
   ssid: '', password: '', encryption: 'WPA', hidden: false,
   firstName: '', lastName: '', company: '', jobTitle: '',
@@ -19,17 +20,22 @@ export const DEFAULT_INPUTS = {
   iosUrl: '', androidUrl: '',
   coin: 'bitcoin', address: '', amount: '',
   summary: '', location: '', description: '',
+  eventStart: '', eventEnd: '', eventAllDay: false,
   utmSource: '', utmMedium: '', utmCampaign: '',
 };
 
 export const DEFAULT_DESIGN = {
-  dotsColor: '#6366f1', dotsColor2: '#ec4899',
-  isGradient: true, gradientType: 'linear', dotsType: 'rounded',
-  cornersSquareColor: '#6366f1', cornersSquareType: 'extra-rounded',
-  cornersDotColor: '#ec4899', cornersDotType: 'dot',
+  // Dark ink on white scans best; the corner dots carry one accent
+  dotsColor: '#1c2230', dotsColor2: '#2540d9',
+  isGradient: false, gradientType: 'linear', dotsType: 'rounded',
+  cornersSquareColor: '#1c2230', cornersSquareType: 'extra-rounded',
+  cornersDotColor: '#2540d9', cornersDotType: 'dot',
   backgroundColor: '#ffffff',
-  margin: 12, size: 300,
-  logoUrl: '', aiPrompt: '', frameText: '',
+  margin: 24, size: 300,
+  logoUrl: '', aiPrompt: '',
+  // "Scan me" frame (included in every export)
+  frameStyle: 'none', frameText: 'Scan me', framePosition: 'bottom',
+  frameColor: '#1c2230', frameTextColor: '#ffffff', frameFont: 'sans',
 };
 
 export const TABS = [
@@ -44,6 +50,23 @@ export const TABS = [
   { id: 'text', label: 'Text', icon: 'Type' },
 ];
 
+/* Never let a full localStorage (quota exceeded) or blocked storage break the
+   app: zustand's persist middleware would otherwise throw on every state change. */
+const safeLocalStorage = {
+  getItem: (name) => { try { return localStorage.getItem(name); } catch { return null; } },
+  setItem: (name, value) => {
+    try {
+      localStorage.setItem(name, value);
+    } catch (e) {
+      console.warn('Could not save settings to browser storage:', e?.name || e);
+    }
+  },
+  removeItem: (name) => { try { localStorage.removeItem(name); } catch { /* ignore */ } },
+};
+
+// Remove avatars left behind by older versions (one copy was stored per edit)
+clearLegacyAvatars();
+
 /* ─────────────────────────────────────────────────────────────────────────
    STORE
    ───────────────────────────────────────────────────────────────────────── */
@@ -51,9 +74,10 @@ export const TABS = [
 export const useStore = create(
   immer(
     persist(
-      (set, get) => ({
+      (set) => ({
         // State
-        isDark: true,
+        // First visit follows the device setting; after that the saved choice wins
+        isDark: typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches === true,
         activeTab: 'url',
         inputs: { ...DEFAULT_INPUTS },
         design: { ...DEFAULT_DESIGN },
@@ -102,9 +126,9 @@ export const useStore = create(
         clearHistory: () => set({ history: [] }),
 
         restoreFromHistory: (item) => set((state) => {
-          state.inputs = item.inputs;
-          state.design = item.design;
-          state.activeTab = item.tab;
+          state.inputs = mergeKnown(DEFAULT_INPUTS, item.inputs);
+          state.design = mergeKnown(DEFAULT_DESIGN, item.design);
+          if (TABS.some((t) => t.id === item.tab)) state.activeTab = item.tab;
         }),
 
         incrementStats: () => set((state) => {
@@ -112,12 +136,7 @@ export const useStore = create(
         }),
 
         resetAll: () => {
-          // Clear avatar storage on full reset
-          try {
-            Object.keys(localStorage)
-              .filter(k => k.startsWith('qr:avatar:'))
-              .forEach(k => localStorage.removeItem(k));
-          } catch { /* ignore */ }
+          clearLegacyAvatars();
           set({
             inputs: { ...DEFAULT_INPUTS },
             design: { ...DEFAULT_DESIGN },
@@ -169,7 +188,18 @@ export const useStore = create(
       }),
       {
         name: 'qr-architect-v2',
-        storage: createJSONStorage(() => localStorage),
+        storage: createJSONStorage(() => safeLocalStorage),
+        // Fill in new default fields and drop removed ones (e.g. old uploaded avatars)
+        merge: (persisted, current) => {
+          const p = persisted || {};
+          return {
+            ...current,
+            ...p,
+            inputs: mergeKnown(DEFAULT_INPUTS, p.inputs),
+            design: mergeKnown(DEFAULT_DESIGN, p.design),
+            history: Array.isArray(p.history) ? p.history : [],
+          };
+        },
         partialize: (state) => ({
           isDark: state.isDark,
           activeTab: state.activeTab,
