@@ -12,7 +12,6 @@
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.2.4",
-    "dompurify": "^3.4.12",
     "immer": "^11.1.8",
     "jsqr": "^1.4.0",
     "lucide-react": "^1.11.0",

@@ -1,9 +1,12 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { QrCode } from 'lucide-react';
+import { QrCode, X, Check, AlertCircle } from 'lucide-react';
 import { useStore, DEFAULT_INPUTS, DEFAULT_DESIGN } from './store';
-import { useScriptLoader, useQR, useToast, ToastProvider, useHotkeys, ThemeContext, useContentHash, useTheme } from './hooks.jsx';
-import { FORMATTERS, validate, encodeState, decodeState, uid, getInitialsSvg, getAvatar, computeSha256, injectSvgHashComment, compressLogo, redactWifiPassword } from './constants.js';
-import { cx } from './ui-components.jsx';
+import { useScriptLoader, useQR, useHotkeys, useContentHash } from './hooks.js';
+import { useToast, ThemeContext } from './contexts.js';
+import { ToastProvider } from './components/ToastProvider.jsx';
+import { FORMATTERS, validate, encodeState, decodeState, uid, getInitialsSvg, computeSha256, injectSvgHashComment, compressLogo, decodeB64Json, safeHttpUrl, buildQrOptions, mergeKnown, getQrCapacityInfo, DEFAULT_MARGIN } from './constants.js';
+import { cx } from './utils.js';
+import { getFrameLayout, composeFramedSvg, drawFramedCanvas } from './frame.js';
 import { HeaderBar } from './sections/HeaderBar';
 import { AIEngine } from './sections/AIEngine';
 import { TabBar } from './sections/TabBar';
@@ -16,7 +19,6 @@ const CDN_URL = 'https://cdn.jsdelivr.net/npm/qr-code-styling@1.5.0/lib/qr-code-
 
 /* ─── Verification Modal (Full 64-character SHA-256 Hash Comparison) ─── */
 function VerificationModal({ open, onClose, currentHash, currentPrefix }) {
-  const { isDark, textDim } = useTheme();
   const [scannedInput, setScannedInput] = useState('');
   const [scannedResult, setScannedResult] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -33,128 +35,160 @@ function VerificationModal({ open, onClose, currentHash, currentPrefix }) {
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm toast-in">
-      <div className={cx('w-full max-w-lg rounded-3xl border p-6 shadow-2xl relative space-y-5',
-        isDark ? 'bg-[#0b0f1e] border-white/10 text-slate-100' : 'bg-white border-slate-300 text-slate-900')}>
-        
-        <div className="flex items-center justify-between border-b pb-4 border-slate-700/40">
-          <div className="flex items-center gap-2">
-            <span className="text-base font-semibold">Integrity Verification</span>
-          </div>
-          <button onClick={onClose} className="p-1 rounded-lg hover:bg-white/10 text-slate-400">✕</button>
-        </div>
-
-        <div className="space-y-4 text-xs">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-ink/50" role="dialog" aria-modal="true" aria-labelledby="verify-title">
+      <div className="w-full max-w-lg rounded-[14px] border border-line bg-surface text-ink p-6 space-y-5">
+        <div className="flex items-start justify-between gap-4">
           <div>
-            <label className={cx('text-[10px] font-mono uppercase tracking-[0.2em] block mb-1', textDim)}>Target Hash Prefix</label>
-            <span className="font-mono text-xs px-2.5 py-1 rounded bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 font-bold">
-              #{currentPrefix}
-            </span>
+            <h2 id="verify-title" className="text-lg font-semibold">Verify a scan</h2>
+            <p className="mt-1 text-sm text-muted">Scan the printed code with your phone, paste what it read, and check that it matches what you made here.</p>
           </div>
-
-          <div>
-            <label className={cx('text-[10px] font-mono uppercase tracking-[0.2em] block mb-1', textDim)}>Full SHA-256 Fingerprint (64 chars)</label>
-            <div className="p-2.5 rounded-xl border bg-black/30 font-mono text-[11px] break-all border-white/10 text-slate-300">
-              {currentHash || 'Computing hash…'}
-            </div>
-          </div>
-
-          <div>
-            <label className={cx('text-[10px] font-mono uppercase tracking-[0.2em] block mb-1', textDim)}>Paste Scanned Content / Payload</label>
-            <textarea
-              rows={3}
-              value={scannedInput}
-              onChange={(e) => setScannedInput(e.target.value)}
-              placeholder="Paste exact scanned QR code text or URL to verify integrity..."
-              className={cx('w-full rounded-xl border p-3 font-mono text-xs outline-none transition',
-                isDark ? 'bg-white/5 border-white/10 text-slate-100 placeholder:text-slate-500 focus:border-indigo-400'
-                  : 'bg-slate-50 border-slate-300 text-slate-900 placeholder:text-slate-400 focus:border-indigo-500')}
-            />
-          </div>
-
-          <button
-            onClick={onVerify}
-            disabled={loading || !scannedInput.trim()}
-            className="w-full py-2.5 rounded-xl font-semibold text-xs bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50 transition shadow-md"
-          >
-            {loading ? 'Computing Hash…' : 'Verify SHA-256 Hash Integrity'}
+          <button onClick={onClose} aria-label="Close" className="p-1.5 rounded-lg hover:bg-sunken text-muted">
+            <X size={18} />
           </button>
-
-          {scannedResult && (
-            <div className={cx('p-4 rounded-2xl border toast-in space-y-2',
-              scannedResult.isMatch
-                ? (isDark ? 'bg-emerald-950/40 border-emerald-500/30 text-emerald-300' : 'bg-emerald-50 border-emerald-300 text-emerald-800')
-                : (isDark ? 'bg-red-950/40 border-red-500/30 text-red-300' : 'bg-red-50 border-red-300 text-red-800'))}>
-              <div className="flex items-center gap-2 font-semibold">
-                {scannedResult.isMatch ? '✅ INTEGRITY VERIFIED (100% Match)' : '❌ HASH MISMATCH (Content differs)'}
-              </div>
-              <div className="font-mono text-[10px] break-all opacity-90">
-                Scanned: {scannedResult.fullHash}
-              </div>
-            </div>
-          )}
         </div>
+
+        <div>
+          <label htmlFor="verify-input" className="text-[13px] font-medium text-muted block mb-1.5">Scanned text or link</label>
+          <textarea
+            id="verify-input"
+            rows={3}
+            dir="auto"
+            value={scannedInput}
+            onChange={(e) => setScannedInput(e.target.value)}
+            placeholder="Paste exactly what your phone showed"
+            className="w-full rounded-lg border bg-surface border-line text-ink placeholder:text-faint focus:border-accent focus:ring-2 focus:ring-accent/20 p-3 text-sm outline-none transition-colors"
+          />
+        </div>
+
+        <button
+          onClick={onVerify}
+          disabled={loading || !scannedInput.trim()}
+          className="w-full h-10 rounded-lg font-semibold text-sm bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50 transition-colors"
+        >
+          {loading ? 'Checking…' : 'Check match'}
+        </button>
+
+        {scannedResult && (
+          <p className={cx('flex items-center gap-2 text-sm font-medium', scannedResult.isMatch ? 'text-ok' : 'text-bad')}>
+            {scannedResult.isMatch ? <Check size={16} /> : <AlertCircle size={16} />}
+            {scannedResult.isMatch ? 'Match. The printed code holds exactly this content.' : 'No match. The scanned content is different from this code.'}
+          </p>
+        )}
+
+        <details className="text-[13px] text-muted">
+          <summary className="cursor-pointer hover:text-ink">Fingerprint details</summary>
+          <p className="mt-2">This code’s SHA-256 fingerprint (file names start with qr-{currentPrefix}):</p>
+          <p className="mt-1 p-2.5 rounded-lg bg-sunken border border-line tabular text-xs break-all text-ink">{currentHash || 'Computing…'}</p>
+          {scannedResult && !scannedResult.isMatch && (
+            <p className="mt-2 tabular text-xs break-all">Scanned: {scannedResult.fullHash}</p>
+          )}
+        </details>
       </div>
     </div>
   );
 }
 
 /* ─── Bio Viewer (for social profile QR scans) ─── */
-function BioViewer({ hash }) {
-  const [data, setData] = useState(null);
+const handle = (v) => encodeURIComponent(String(v).trim().replace(/^@/, ''));
 
-  useEffect(() => {
-    try {
-      const b64 = hash.slice(5);
-      // FIXED: Use TextDecoder instead of deprecated escape
-      const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
-      const json = new TextDecoder().decode(bytes);
-      setData(JSON.parse(json));
-    } catch (e) {
-      console.error('Failed to parse bio hash', e);
-    }
+function BioViewer({ hash }) {
+  // The page content comes from the link itself, so treat every field as untrusted
+  const data = useMemo(() => {
+    const parsed = decodeB64Json(hash.slice(5));
+    return parsed && typeof parsed === 'object' ? parsed : null;
   }, [hash]);
 
-  if (!data) return <div className="flex items-center justify-center min-h-screen text-slate-500 font-sans">Invalid or missing bio link</div>;
+  if (!data) return <div className="flex items-center justify-center min-h-screen text-muted font-sans">Invalid or missing bio link</div>;
+
+  const str = (v) => (typeof v === 'string' ? v : '');
+  const avatar = safeHttpUrl(str(data.av));
+  const name = str(data.n);
+  const bio = str(data.b);
 
   const links = [
-    data.fb && { name: 'Facebook', url: data.fb, c: '#1877F2' },
-    data.wa && { name: 'WhatsApp', url: `https://wa.me/${data.wa.replace(/\D/g, '')}`, c: '#25D366' },
-    data.ig && { name: 'Instagram', url: `https://instagram.com/${data.ig.replace('@', '')}`, c: '#E4405F' },
-    data.x && { name: 'X', url: `https://x.com/${data.x.replace('@', '')}`, c: '#000000' },
-    data.in && { name: 'LinkedIn', url: data.in, c: '#0077b5' },
-    data.yt && { name: 'YouTube', url: data.yt, c: '#FF0000' },
+    safeHttpUrl(str(data.fb)) && { name: 'Facebook', url: safeHttpUrl(str(data.fb)), c: '#1877F2' },
+    str(data.wa).replace(/\D/g, '') && { name: 'WhatsApp', url: `https://wa.me/${str(data.wa).replace(/\D/g, '')}`, c: '#25D366' },
+    str(data.ig).trim() && { name: 'Instagram', url: `https://instagram.com/${handle(data.ig)}`, c: '#E4405F' },
+    str(data.x).trim() && { name: 'X', url: `https://x.com/${handle(data.x)}`, c: '#000000' },
+    safeHttpUrl(str(data.in)) && { name: 'LinkedIn', url: safeHttpUrl(str(data.in)), c: '#0077b5' },
+    safeHttpUrl(str(data.yt)) && { name: 'YouTube', url: safeHttpUrl(str(data.yt)), c: '#FF0000' },
   ].filter(Boolean);
 
   return (
-    <div className="min-h-screen flex flex-col items-center py-12 px-4 bg-slate-50 font-sans text-slate-900">
-      <div className="w-full max-w-md bg-white rounded-3xl p-8 shadow-xl flex flex-col items-center">
-        {data.av ? (
+    <div className="min-h-screen flex flex-col items-center py-12 px-4 bg-sunken font-sans text-ink">
+      <div className="w-full max-w-md bg-surface rounded-[14px] p-8 flex flex-col items-center">
+        {avatar ? (
           <img
-            src={getAvatar(data.av) || ''}
+            src={avatar}
+            referrerPolicy="no-referrer"
             alt="Avatar"
-            className="w-28 h-28 md:w-32 md:h-32 rounded-full mb-4 border-4 border-white shadow-xl object-cover ring-4 ring-indigo-500/20 shadow-indigo-500/10 transition-transform hover:scale-105"
+            className="w-28 h-28 md:w-32 md:h-32 rounded-full mb-4 border-4 border-surface object-cover ring-1 ring-line"
             style={{ imageRendering: 'auto' }}
             onError={(e) => { e.target.style.display = 'none'; }}
           />
         ) : (
-          <div className="w-28 h-28 md:w-32 md:h-32 rounded-full bg-gradient-to-br from-indigo-500 to-pink-500 flex items-center justify-center text-white text-4xl font-bold mb-4 uppercase shadow-xl ring-4 ring-indigo-500/20">
-            {(data.n || '✨').charAt(0)}
+          <div className="w-28 h-28 md:w-32 md:h-32 rounded-full bg-accent flex items-center justify-center text-on-accent text-4xl font-bold mb-4 uppercase ring-4 ring-accent/20">
+            {Array.from(name || '?')[0]}
           </div>
         )}
-        <h1 className="text-2xl font-bold mb-2 text-center">{data.n || 'My Links'}</h1>
-        {data.b && <p className="text-slate-500 text-center mb-8 whitespace-pre-wrap">{data.b}</p>}
+        <h1 dir="auto" className="text-2xl font-bold mb-2 text-center">{name || 'My Links'}</h1>
+        {bio && <p dir="auto" className="text-muted text-center mb-8 whitespace-pre-wrap">{bio}</p>}
 
         <div className="w-full flex flex-col gap-3">
           {links.map((l, idx) => (
-            <a key={idx} href={l.url} style={{ background: l.c }} 
-              className="flex items-center p-4 rounded-xl text-white font-semibold transition-transform hover:-translate-y-1 hover:brightness-110 shadow-md">
+            <a key={idx} href={l.url} rel="noopener noreferrer" style={{ background: l.c }}
+              className="flex items-center p-4 rounded-lg text-on-accent font-semibold transition-transform hover:-translate-y-1 hover:brightness-110">
               <div className="flex-grow text-center">{l.name}</div>
             </a>
           ))}
         </div>
       </div>
-      <div className="mt-auto pt-8 text-xs font-medium text-slate-400">Powered by QR Architect AI</div>
+      <div className="mt-auto pt-8 text-xs font-medium text-muted">Powered by QR Architect AI</div>
+    </div>
+  );
+}
+
+/* ─── App Store Smart Redirect (for App QR codes with both iOS and Android links) ─── */
+const APP_STORE_HOSTS = /(^|\.)(apple\.com|play\.google\.com|google\.com|onelink\.me|app\.link|page\.link|apps\.samsung\.com|appgallery\.huawei\.com)$/i;
+
+function AppRedirect({ hash }) {
+  const target = useMemo(() => {
+    const parsed = decodeB64Json(hash.slice(5));
+    const ios = safeHttpUrl(typeof parsed?.i === 'string' ? parsed.i : '');
+    const android = safeHttpUrl(typeof parsed?.a === 'string' ? parsed.a : '');
+    return { ios, android };
+  }, [hash]);
+
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  const isAndroid = /android/i.test(ua);
+  // iPadOS reports itself as Mac; touch support tells them apart
+  const isIOS = /iphone|ipad|ipod/i.test(ua) || (/macintosh/i.test(ua) && navigator.maxTouchPoints > 1);
+  const autoTarget = isAndroid ? target.android : isIOS ? target.ios : '';
+  // Only auto-redirect to known store hosts; anything else needs a tap
+  const canAuto = (() => {
+    try { return Boolean(autoTarget) && APP_STORE_HOSTS.test(new URL(autoTarget).hostname); } catch { return false; }
+  })();
+
+  useEffect(() => {
+    if (canAuto) window.location.replace(autoTarget);
+  }, [canAuto, autoTarget]);
+
+  if (!target.ios && !target.android) {
+    return <div className="flex items-center justify-center min-h-screen text-muted font-sans">Invalid or missing app link</div>;
+  }
+
+  return (
+    <div className="min-h-screen flex flex-col items-center justify-center py-12 px-4 bg-sunken font-sans text-ink">
+      <div className="w-full max-w-sm bg-surface rounded-[14px] p-8 flex flex-col items-center gap-3">
+        <h1 className="text-xl font-bold mb-2 text-center">{canAuto ? 'Opening the app store…' : 'Get the app'}</h1>
+        {target.ios && (
+          <a href={target.ios} rel="noopener noreferrer" className="w-full text-center p-4 rounded-lg bg-black text-on-accent font-semibold">App Store (iPhone / iPad)</a>
+        )}
+        {target.android && (
+          <a href={target.android} rel="noopener noreferrer" className="w-full text-center p-4 rounded-lg bg-ok text-on-accent font-semibold">Google Play (Android)</a>
+        )}
+      </div>
+      <div className="mt-auto pt-8 text-xs font-medium text-muted">Powered by QR Architect AI</div>
     </div>
   );
 }
@@ -169,6 +203,9 @@ function AppInner() {
   const [historyOpen, setHistoryOpen] = useState(false);
 
   const [verifyOpen, setVerifyOpen] = useState(false);
+  // Uploaded logo before background removal (kept in memory only)
+  const [logoOriginal, setLogoOriginal] = useState(null);
+  const [bgBusy, setBgBusy] = useState(null);
   const scriptState = useScriptLoader(CDN_URL, 'QRCodeStyling');
 
   const qrData = useMemo(() => FORMATTERS[store.activeTab](store.inputs), [store.activeTab, store.inputs]);
@@ -183,6 +220,11 @@ function AppInner() {
     }
     return store.design;
   }, [store.design, store.activeTab, store.inputs.firstName, store.inputs.lastName]);
+
+  const capacity = useMemo(
+    () => getQrCapacityInfo(qrData, Boolean(effectiveDesign.logoUrl)),
+    [qrData, effectiveDesign.logoUrl]
+  );
 
   const { containerRef: desktopContainerRef, instance: desktopInstance, bufferSize: desktopBufferSize } = useQR({ 
     scriptReady: scriptState === 'ready', 
@@ -199,16 +241,18 @@ function AppInner() {
   // Load from URL hash on mount
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    if (window.location.hash.length > 1 && !window.location.hash.startsWith('#bio:')) {
+    if (window.location.hash.length > 1 && !window.location.hash.startsWith('#bio:') && !window.location.hash.startsWith('#app:')) {
       const decoded = decodeState(window.location.hash.slice(1));
       if (decoded?.inputs && decoded?.design) {
-        store.setInputs(decoded.inputs);
-        store.setDesignObj(decoded.design);
-        if (decoded.tab) store.setTab(decoded.tab);
+        store.setInputs(mergeKnown(DEFAULT_INPUTS, decoded.inputs));
+        store.setDesignObj(mergeKnown(DEFAULT_DESIGN, decoded.design));
+        if (FORMATTERS[decoded.tab]) store.setTab(decoded.tab);
         toast.info('Restored from shared link');
         window.history.replaceState(null, '', window.location.pathname);
       }
     }
+    // Runs once on first load only; re-running it when store/toast change would re-apply the link
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const onInputChange = useCallback((e) => {
@@ -232,16 +276,47 @@ function AppInner() {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      toast.info('Optimizing logo...');
+      toast.info('Optimizing image…');
       const { dataUrl } = await compressLogo(file);
       store.pushUndo();
       store.setDesign('logoUrl', dataUrl);
-      toast.success('Logo uploaded & optimized');
+      setLogoOriginal(dataUrl);
+      toast.success('Image added to the QR code');
     } catch (err) {
       console.error('Logo processing failed:', err);
       toast.error('Failed to process logo image');
     }
   }, [store, toast]);
+
+  // Background removal always starts from the uploaded image, so trying a
+  // different tolerance never compounds earlier cuts.
+  const onRemoveLogoBackground = useCallback(async (mode, tolerance) => {
+    if (!store.design.logoUrl) return;
+    const source = logoOriginal || store.design.logoUrl;
+    setBgBusy(mode);
+    try {
+      if (mode === 'photo') toast.info('Finding the person in the photo…');
+      const { removePlainBackground, removePhotoBackground } = await import('./bgremove.js');
+      const result = mode === 'photo'
+        ? await removePhotoBackground(source)
+        : await removePlainBackground(source, tolerance);
+      if (!logoOriginal) setLogoOriginal(source);
+      store.pushUndo();
+      store.setDesign('logoUrl', result);
+      toast.success('Background removed');
+    } catch (err) {
+      console.error('Background removal failed:', err);
+      toast.error(err?.message && err.message.length < 80 ? err.message : 'Could not remove the background');
+    } finally {
+      setBgBusy(null);
+    }
+  }, [logoOriginal, store, toast]);
+
+  const onRestoreLogo = useCallback(() => {
+    if (!logoOriginal) return;
+    store.pushUndo();
+    store.setDesign('logoUrl', logoOriginal);
+  }, [logoOriginal, store]);
 
   // Requirement: Redact Wi-Fi passwords in history for privacy & shoulder-surfing prevention
   const addToHistory = useCallback(() => {
@@ -257,7 +332,11 @@ function AppInner() {
       tab: store.activeTab,
       data: redactedData,
       inputs: redactedInputs,
-      design: store.design,
+      // Uploaded logos are large data URLs; keeping them in every history entry
+      // quickly fills browser storage. Short logo links are kept.
+      design: store.design.logoUrl?.startsWith('data:') && store.design.logoUrl.length > 2000
+        ? { ...store.design, logoUrl: '' }
+        : store.design,
     };
     store.addHistory(item);
   }, [store, qrData]);
@@ -272,55 +351,63 @@ function AppInner() {
   }, [store, toast]);
 
   // Requirement: Dedicated SVG QRCodeStyling instance to guarantee all 3 corner patterns are unclipped & fully visible
-  const onDownload = useCallback(async (ext) => {
+  // Plain function (not useCallback): it reads the QR instance refs at click time.
+  // The live QR canvas (2× buffer) used for raster exports and copying
+  const getQrCanvas = () => {
     const activeInstance = desktopInstance.current || mobileInstance.current;
-    if (!activeInstance || scriptState !== 'ready') return;
+    if (activeInstance?._canvas?.nodeName === 'CANVAS') return activeInstance._canvas;
+    return desktopContainerRef.current?.querySelector('canvas') || mobileContainerRef.current?.querySelector('canvas') || null;
+  };
+
+  const saveBlob = (blob, name) => {
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+  };
+
+  const canvasToBlob = (canvas, type, quality) => new Promise((res, rej) =>
+    canvas.toBlob((b) => (b ? res(b) : rej(new Error('toBlob failed'))), type, quality));
+
+  // Plain function (not useCallback): it reads the QR instance refs at click time.
+  const onDownload = async (ext) => {
+    if (!capacity.fits) {
+      toast.error('Content is too large for a QR code');
+      return;
+    }
+    if (scriptState !== 'ready') return;
     try {
       const fileName = `qr-${hashPrefix || '00000000'}`;
       if (ext === 'svg') {
-        const targetSize = store.design.size || 300;
-        const targetMargin = store.design.margin || 12;
+        const targetSize = effectiveDesign.size || 300;
+        const targetMargin = effectiveDesign.margin ?? DEFAULT_MARGIN;
 
-        // Instantiate dedicated SVG generator with matched targetSize and targetMargin
-        const svgOptions = {
+        // Same options as the preview (incl. vCard initials logo and UTF-8 data), at the chosen size
+        const svgOptions = buildQrOptions({
+          data: qrData,
+          design: effectiveDesign,
           width: targetSize,
-          height: targetSize,
-          data: qrData || ' ',
           margin: targetMargin,
-          image: store.design.logoUrl || undefined,
-          qrOptions: { typeNumber: 0, mode: 'Byte', errorCorrectionLevel: 'H' },
-          imageOptions: { hideBackgroundDots: true, imageSize: 0.38, margin: 12 },
-          dotsOptions: {
-            type: store.design.dotsType,
-            ...(store.design.isGradient
-              ? {
-                gradient: {
-                  type: store.design.gradientType,
-                  colorStops: [
-                    { offset: 0, color: store.design.dotsColor },
-                    { offset: 1, color: store.design.dotsColor2 }
-                  ]
-                }
-              }
-              : { color: store.design.dotsColor }),
-          },
-          backgroundOptions: { color: store.design.backgroundColor },
-          cornersSquareOptions: { type: store.design.cornersSquareType, color: store.design.cornersSquareColor },
-          cornersDotOptions: { type: store.design.cornersDotType, color: store.design.cornersDotColor },
-        };
+          logoMargin: Math.round(16 * (targetSize / 800)),
+        });
 
         const svgInstance = new window.QRCodeStyling(svgOptions);
         const rawBlob = await svgInstance.getRawData('svg');
-        const svgText = await rawBlob.text();
+        const qrSvgText = await rawBlob.text();
 
-        const commentInjected = injectSvgHashComment(svgText, fullHash);
-        const blob = new Blob([commentInjected], { type: 'image/svg+xml' });
-        const link = document.createElement('a');
-        link.href = URL.createObjectURL(blob);
-        link.download = `${fileName}.svg`;
-        link.click();
+        // Wrap in the "scan me" frame (if any) at the same layout as the preview
+        const framed = composeFramedSvg(getFrameLayout(effectiveDesign, targetSize), qrSvgText);
+        const commentInjected = injectSvgHashComment(framed, fullHash);
+        saveBlob(new Blob([commentInjected], { type: 'image/svg+xml' }), `${fileName}.svg`);
       } else {
-        activeInstance.download({ extension: ext, name: fileName });
+        const qrCanvas = getQrCanvas();
+        if (!qrCanvas) throw new Error('QR canvas not found');
+        const layout = getFrameLayout(effectiveDesign, qrCanvas.width);
+        // JPEG has no transparency: put white behind anything transparent
+        const out = drawFramedCanvas(layout, qrCanvas, { opaqueBackground: ext === 'jpeg' ? '#ffffff' : null });
+        const blob = await canvasToBlob(out, `image/${ext}`, ext === 'png' ? undefined : 0.92);
+        saveBlob(blob, `${fileName}.${ext === 'jpeg' ? 'jpg' : ext}`);
       }
       addToHistory();
       store.incrementStats();
@@ -329,20 +416,18 @@ function AppInner() {
       toast.error('Export failed');
       console.error(err);
     }
-  }, [desktopInstance, mobileInstance, scriptState, hashPrefix, fullHash, toast, addToHistory, store, qrData]);
+  };
 
-  const onCopy = useCallback(async () => {
-    const activeInstance = desktopInstance.current || mobileInstance.current;
-    if (!activeInstance || scriptState !== 'ready') return;
+  // Plain function (not useCallback): it reads the QR instance refs at click time.
+  const onCopy = async () => {
+    if (scriptState !== 'ready') return;
     setCopyState('copying');
     try {
-      const canvas = activeInstance._canvas?.nodeName === 'CANVAS'
-        ? activeInstance._canvas
-        : (desktopContainerRef.current?.querySelector('canvas') || mobileContainerRef.current?.querySelector('canvas'));
-      if (!canvas) throw new Error('Canvas not found');
+      const qrCanvas = getQrCanvas();
+      if (!qrCanvas) throw new Error('Canvas not found');
       if (!navigator.clipboard || !window.ClipboardItem) throw new Error('Clipboard API unavailable');
-      const blob = await new Promise((res, rej) =>
-        canvas.toBlob((b) => (b ? res(b) : rej(new Error('toBlob failed'))), 'image/png'));
+      const out = drawFramedCanvas(getFrameLayout(effectiveDesign, qrCanvas.width), qrCanvas);
+      const blob = await canvasToBlob(out, 'image/png');
       await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
       setCopyState('copied');
       addToHistory();
@@ -354,7 +439,7 @@ function AppInner() {
       toast.error('Clipboard unavailable');
       setTimeout(() => setCopyState('idle'), 2000);
     }
-  }, [desktopInstance, mobileInstance, scriptState, toast, addToHistory]);
+  };
 
   const onShare = useCallback(async () => {
     let safeInputs = { ...store.inputs };
@@ -378,38 +463,57 @@ function AppInner() {
   }), [store]);
   useHotkeys(hotkeys);
 
+  // Keyboard shortcuts call the latest handlers without re-subscribing every render
+  const shortcutHandlers = useRef({ onCopy, onDownload });
+  useEffect(() => {
+    shortcutHandlers.current = { onCopy, onDownload };
+  });
   useEffect(() => {
     const handler = (e) => {
       const mod = e.metaKey || e.ctrlKey;
       if (!mod || !e.shiftKey) return;
-      if (e.key.toLowerCase() === 'c') { e.preventDefault(); onCopy(); }
-      if (e.key.toLowerCase() === 'd') { e.preventDefault(); onDownload('png'); }
+      if (e.key.toLowerCase() === 'c') { e.preventDefault(); shortcutHandlers.current.onCopy(); }
+      if (e.key.toLowerCase() === 'd') { e.preventDefault(); shortcutHandlers.current.onDownload('png'); }
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [onCopy, onDownload]);
+  }, []);
 
+  // Semantic tokens (see index.css): light and dark differ only in CSS variables
   const theme = useMemo(() => ({
     isDark: store.isDark,
-    glass: store.isDark
-      ? 'bg-white/[0.04] border-white/10 backdrop-blur-xl'
-      : 'bg-white border-slate-300 shadow-[0_1px_3px_rgba(15,23,42,0.06),0_12px_32px_-8px_rgba(15,23,42,0.12)]',
-    glassSoft: store.isDark ? 'bg-white/[0.02] border-white/5' : 'bg-[#f1f0ec] border-slate-300',
-    textMuted: store.isDark ? 'text-slate-400' : 'text-slate-600',
-    textDim: store.isDark ? 'text-slate-500' : 'text-slate-500',
-    borderSoft: store.isDark ? 'border-white/10' : 'border-slate-300',
+    glass: 'bg-surface border-line',
+    glassSoft: 'bg-sunken border-line',
+    textMuted: 'text-muted',
+    textDim: 'text-faint',
+    borderSoft: 'border-line',
   }), [store.isDark]);
+
+  // Put the theme class on <html> so the page background and portals follow it
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', store.isDark);
+  }, [store.isDark]);
+
+  // On phones, hide the "jump to preview" button while the preview is on screen
+  const mobilePreviewRef = useRef(null);
+  const [mobilePreviewVisible, setMobilePreviewVisible] = useState(false);
+  useEffect(() => {
+    const el = mobilePreviewRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return undefined;
+    const observer = new IntersectionObserver(([entry]) => setMobilePreviewVisible(entry.isIntersecting), { threshold: 0.05 });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const workspaceModes = [
+    { id: 'content', label: 'Content' },
+    { id: 'design', label: 'Design' },
+    { id: 'ai', label: 'Theme ideas' },
+  ];
 
   return (
     <ThemeContext.Provider value={theme}>
-      <div className={cx('min-h-screen font-sans relative overflow-x-hidden transition-colors duration-300',
-        store.isDark ? 'dark text-slate-100' : 'text-slate-900')}>
-
-        <div className={cx('fixed inset-0 -z-10', store.isDark ? 'bg-[#07081a]' : 'bg-[#e8e4dc]')}>
-          <div className="absolute top-[-20%] left-[-10%] w-[60vw] h-[60vw] rounded-full blur-3xl mesh-a bg-indigo-600/30" />
-          <div className="absolute bottom-[-20%] right-[-10%] w-[55vw] h-[55vw] rounded-full blur-3xl mesh-b bg-pink-600/20" />
-        </div>
-
+      <div className="min-h-screen font-sans text-ink bg-paper">
         <HeaderBar
           scriptState={scriptState}
           isDark={store.isDark}
@@ -424,68 +528,42 @@ function AppInner() {
           canRedo={store.redoStack.length > 0}
         />
 
-        <main className="max-w-screen-2xl mx-auto px-6 py-8">
-          <div className="mb-8 flex flex-col md:flex-row md:items-end md:justify-between gap-4">
+        <main className="max-w-screen-2xl mx-auto px-4 sm:px-6 pb-10">
+          {/* Bilingual title: the same promise in both languages the tool is built for */}
+          <div className="py-8 md:py-10 grid gap-3 md:grid-cols-2 md:items-end border-b border-line mb-6">
             <div>
-              <p className={cx('text-[11px] font-mono uppercase tracking-[0.25em] mb-2', theme.textDim)}>
-                ◆ Generative QR Studio · <span className="opacity-60">v2.1</span>
-              </p>
-              <h2 className="text-4xl md:text-5xl font-display leading-[0.95] tracking-tight">
-                Design codes that<span className="italic"> feel </span>like brand.
+              <h2 className="text-[34px] md:text-[44px] font-semibold leading-[1.05] tracking-[-0.02em]">
+                QR codes, ready to print.
               </h2>
-            </div>
-            <div className="flex flex-col gap-2 md:items-end">
-              <p className={cx('max-w-sm text-sm', theme.textMuted)}>
-                Eight data types. AI themes. History. Frames. Shareable links. Export anywhere.
+              <p className="mt-3 max-w-[56ch] text-[15px] leading-relaxed text-muted">
+                Menus, links, contact cards, Wi-Fi and events. Style the code, check that it scans, and download it as PNG or SVG.
               </p>
-              <div className="flex items-center gap-2 text-[10px] font-mono">
-                <span className={cx('uppercase tracking-[0.2em]', theme.textDim)}>Editing</span>
-                <span className="px-2 py-0.5 rounded border border-indigo-500/30 bg-indigo-500/10 text-indigo-300 uppercase tracking-[0.15em]">{store.activeTab}</span>
-                <span className={cx('uppercase tracking-[0.2em]', theme.textDim)}>· {qrData.length} chars</span>
-              </div>
             </div>
+            <p lang="ar" dir="rtl" className="text-[30px] md:text-[40px] font-semibold leading-[1.2] text-faint md:text-right">
+              رموز QR جاهزة للطباعة
+            </p>
           </div>
 
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-            <div className="xl:col-span-8 space-y-6">
-              {/* Workspace Mode Switcher */}
-              <div className={cx(
-                "p-1.5 rounded-2xl border backdrop-blur-xl flex items-center gap-1.5 transition-all shadow-md",
-                store.isDark ? "bg-white/[0.04] border-white/10" : "bg-white/90 border-slate-300"
-              )}>
-                <button
-                  onClick={() => setWorkspaceMode('content')}
-                  className={cx(
-                    'flex-1 flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-xs font-semibold transition-all',
-                    workspaceMode === 'content'
-                      ? 'bg-gradient-to-r from-indigo-500 to-indigo-600 text-white shadow-md shadow-indigo-500/20'
-                      : store.isDark ? 'text-slate-400 hover:text-slate-200 hover:bg-white/5' : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
-                  )}
-                >
-                  <span>📝 Content & Data</span>
-                </button>
-                <button
-                  onClick={() => setWorkspaceMode('design')}
-                  className={cx(
-                    'flex-1 flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-xs font-semibold transition-all',
-                    workspaceMode === 'design'
-                      ? 'bg-gradient-to-r from-indigo-500 to-pink-500 text-white shadow-md shadow-pink-500/20'
-                      : store.isDark ? 'text-slate-400 hover:text-slate-200 hover:bg-white/5' : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
-                  )}
-                >
-                  <span>🎨 Visual Designer</span>
-                </button>
-                <button
-                  onClick={() => setWorkspaceMode('ai')}
-                  className={cx(
-                    'flex-1 flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-xs font-semibold transition-all',
-                    workspaceMode === 'ai'
-                      ? 'bg-gradient-to-r from-pink-500 to-purple-600 text-white shadow-md shadow-purple-500/20'
-                      : store.isDark ? 'text-slate-400 hover:text-slate-200 hover:bg-white/5' : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
-                  )}
-                >
-                  <span>🪄 AI Assistant</span>
-                </button>
+            <div className="xl:col-span-8 space-y-5">
+              {/* Workspace switcher: plain underline tabs */}
+              <div role="tablist" aria-label="Workspace" className="flex gap-6 border-b border-line">
+                {workspaceModes.map((m) => (
+                  <button
+                    key={m.id}
+                    role="tab"
+                    aria-selected={workspaceMode === m.id}
+                    onClick={() => setWorkspaceMode(m.id)}
+                    className={cx(
+                      '-mb-px pb-3 pt-1 text-[15px] font-medium border-b-2 transition-colors',
+                      workspaceMode === m.id
+                        ? 'border-accent text-ink'
+                        : 'border-transparent text-muted hover:text-ink'
+                    )}
+                  >
+                    {m.label}
+                  </button>
+                ))}
               </div>
 
               {workspaceMode === 'content' && (
@@ -496,7 +574,7 @@ function AppInner() {
                     inputs={store.inputs}
                     onInputChange={onInputChange}
                     validation={validation}
-                    qrLen={qrData.length}
+                    capacity={capacity}
                   />
                 </>
               )}
@@ -507,6 +585,10 @@ function AppInner() {
                   onDesignChange={onDesignChange}
                   onApplyPreset={onApplyPreset}
                   onLogoUpload={onLogoUpload}
+                  onRemoveLogoBackground={onRemoveLogoBackground}
+                  onRestoreLogo={onRestoreLogo}
+                  logoEdited={Boolean(logoOriginal) && logoOriginal !== store.design.logoUrl}
+                  bgBusy={bgBusy}
                   qrInstance={desktopInstance.current || mobileInstance.current}
                 />
               )}
@@ -523,7 +605,7 @@ function AppInner() {
               )}
             </div>
 
-            <aside className="hidden xl:block xl:col-span-4 xl:sticky xl:top-24 xl:self-start space-y-4">
+            <aside className="hidden xl:block xl:col-span-4 xl:sticky xl:top-20 xl:self-start">
               <PreviewPanel
                 design={store.design}
                 qrData={qrData}
@@ -540,12 +622,8 @@ function AppInner() {
             </aside>
           </div>
 
-          <footer className={cx('mt-12 pt-6 border-t', theme.borderSoft)}>
-            <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-              <p className={cx('text-[10px] font-mono uppercase tracking-[0.2em]', theme.textDim)}>
-                QR Architect AI · Made to scan, designed to last
-              </p>
-            </div>
+          <footer className="mt-12 pt-6 border-t border-line text-[13px] text-faint">
+            QR Architect. Codes are made in your browser; nothing you type is uploaded.
           </footer>
         </main>
 
@@ -565,19 +643,21 @@ function AppInner() {
         />
       </div>
 
-      <div className="xl:hidden fixed bottom-6 right-6 z-50">
+      <div className={cx('xl:hidden fixed bottom-6 right-6 z-50 transition-opacity', mobilePreviewVisible && 'opacity-0 pointer-events-none')}
+        aria-hidden={mobilePreviewVisible}>
         <button
           onClick={() => {
             const el = document.getElementById('preview-panel-mobile');
             if (el) el.scrollIntoView({ behavior: 'smooth' });
           }}
-          className="w-14 h-14 bg-slate-900 text-white rounded-full flex items-center justify-center shadow-2xl border-2 border-white/20 active:scale-95 transition-transform"
+          className="w-14 h-14 bg-accent text-on-accent rounded-full flex items-center justify-center shadow-[0_6px_20px_-6px_rgba(28,34,48,0.45)] active:scale-95 transition-transform"
           aria-label="Scroll to preview"
+          tabIndex={mobilePreviewVisible ? -1 : 0}
         >
           <QrCode size={24} />
         </button>
       </div>
-      <div id="preview-panel-mobile" className="xl:hidden px-6 pb-24">
+      <div id="preview-panel-mobile" ref={mobilePreviewRef} className="xl:hidden px-4 sm:px-6 pb-24 bg-paper">
         <PreviewPanel
           design={store.design}
           qrData={qrData}
@@ -607,6 +687,9 @@ export default function App() {
 
   if (hash.startsWith('#bio:')) {
     return <BioViewer hash={hash} />;
+  }
+  if (hash.startsWith('#app:')) {
+    return <AppRedirect hash={hash} />;
   }
 
   return (

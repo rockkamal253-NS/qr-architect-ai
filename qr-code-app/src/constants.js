@@ -2,8 +2,6 @@
    CONSTANTS, VALIDATORS & FORMATTERS
    ═══════════════════════════════════════════════════════════════════════════ */
 
-import DOMPurify from 'dompurify';
-
 /* ─── URL Helpers ─── */
 export const appendUTM = (baseStr, d) => {
   if (!baseStr || (!d.utmSource && !d.utmMedium && !d.utmCampaign)) return baseStr;
@@ -16,26 +14,196 @@ export const appendUTM = (baseStr, d) => {
   } catch { return baseStr; }
 };
 
-/* ─── Sanitization ─── */
+/* ─── Sanitization ───
+   QR payloads are plain text that is never rendered as HTML, so the text must
+   reach the QR code exactly as typed (including <, >, & and quotes). We only
+   strip invisible control characters (keeping tab and newlines) and trim. */
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
+
 export const sanitize = (input) => {
   if (typeof input !== 'string') return '';
-  try {
-    if (typeof window !== 'undefined' && DOMPurify && typeof DOMPurify.sanitize === 'function') {
-      return DOMPurify.sanitize(input, { ALLOWED_TAGS: [], ALLOWED_ATTR: [] }).trim();
-    }
-    // Safe string fallback for non-browser/node environments
-    return input.replace(/<[^>]*>/g, '').trim();
-  } catch {
-    return input.trim();
-  }
+  return input.replace(CONTROL_CHARS, '').trim();
 };
 
 export const sanitizeUrl = (url) => {
   if (!url) return '';
   const clean = sanitize(url);
-  // Block javascript: and data: URLs for security
-  if (/^(javascript|data|vbscript):/i.test(clean)) return '';
+  // Browsers ignore tabs/newlines inside a URL scheme ("java\tscript:"), so check without them.
+  // eslint-disable-next-line no-control-regex
+  const schemeCheck = clean.replace(/[\s\u0000-\u001F]/g, '');
+  // Block javascript:, data: and vbscript: URLs for security
+  if (/^(javascript|data|vbscript):/i.test(schemeCheck)) return '';
   return clean;
+};
+
+/* Only allow absolute http(s) links. Used for anything rendered as a clickable
+   link or image on our own pages (bio page, app redirect page). */
+export const safeHttpUrl = (url) => {
+  const clean = sanitizeUrl(typeof url === 'string' ? url : '');
+  if (!clean) return '';
+  try {
+    const u = new URL(clean);
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.toString() : '';
+  } catch {
+    return '';
+  }
+};
+
+/* ─── QR Byte Encoding & Capacity ───
+   qr-code-styling (via qrcode-generator) keeps only the low 8 bits of each
+   JavaScript character, which corrupts Arabic and any other non-Latin text.
+   We convert the payload to UTF-8 ourselves and hand the library a string
+   where every character is exactly one byte. */
+export const utf8Bytes = (str) => new TextEncoder().encode(typeof str === 'string' ? str : '');
+
+export const utf8ByteLength = (str) => utf8Bytes(str).length;
+
+export const toQrByteString = (str) => {
+  const bytes = utf8Bytes(str);
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 1) out += String.fromCharCode(bytes[i]);
+  return out;
+};
+
+// Maximum bytes a QR code (version 40, byte mode) can hold at each error-correction level.
+export const QR_BYTE_CAPACITY = { L: 2953, M: 2331, Q: 1663, H: 1273 };
+
+// A logo covers part of the code, so it needs the strongest error correction (H).
+// Without a logo, M gives a less dense, easier-to-scan code that holds far more data.
+export const pickErrorCorrection = (hasLogo) => (hasLogo ? 'H' : 'M');
+
+export const getQrCapacityInfo = (data, hasLogo) => {
+  const level = pickErrorCorrection(hasLogo);
+  const bytes = utf8ByteLength(data);
+  const max = QR_BYTE_CAPACITY[level];
+  return { level, bytes, max, fits: bytes <= max };
+};
+
+/* ─── Shared qr-code-styling options ───
+   Used by both the live preview and the SVG export so they always match.
+   `data` is the original (Unicode) payload; it is converted to UTF-8 here. */
+// About 2 modules of blank border for typical codes at 300px
+export const DEFAULT_MARGIN = 24;
+
+export const buildQrOptions = ({ data, design, width, margin, logoMargin }) => {
+  const hasLogo = Boolean(design.logoUrl);
+  return {
+    width,
+    height: width,
+    data: toQrByteString(data || ' '),
+    margin,
+    image: design.logoUrl || undefined,
+    qrOptions: { typeNumber: 0, mode: 'Byte', errorCorrectionLevel: pickErrorCorrection(hasLogo) },
+    imageOptions: { hideBackgroundDots: true, imageSize: 0.38, margin: logoMargin },
+    dotsOptions: {
+      type: design.dotsType,
+      ...(design.isGradient
+        ? {
+          gradient: {
+            type: design.gradientType,
+            colorStops: [
+              { offset: 0, color: design.dotsColor },
+              { offset: 1, color: design.dotsColor2 },
+            ],
+          },
+        }
+        : { color: design.dotsColor }),
+    },
+    backgroundOptions: { color: design.backgroundColor },
+    cornersSquareOptions: { type: design.cornersSquareType, color: design.cornersSquareColor },
+    cornersDotOptions: { type: design.cornersDotType, color: design.cornersDotColor },
+  };
+};
+
+/* ─── Base64 JSON helpers (Unicode-safe), used for #bio: and #app: links ─── */
+export const encodeB64Json = (obj) => {
+  const bytes = utf8Bytes(JSON.stringify(obj));
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+};
+
+export const decodeB64Json = (b64) => {
+  try {
+    const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    return JSON.parse(new TextDecoder().decode(bytes));
+  } catch {
+    return null;
+  }
+};
+
+const appBaseUrl = () => (typeof window !== 'undefined'
+  ? `${window.location.origin}${window.location.pathname.replace(/\/$/, '')}`
+  : '');
+
+/* ─── vCard / iCalendar text escaping ───
+   In both formats \\ , ; and line breaks are special inside text values, so a
+   company like "Smith, Jones & Co" must be written as "Smith\\, Jones & Co". */
+export const escapeCardText = (s) => sanitize(s)
+  .replace(/\\/g, '\\\\')
+  .replace(/([,;])/g, '\\$1')
+  .replace(/\r\n|\r|\n/g, '\\n');
+
+// URIs, phone numbers and e-mail addresses are not escaped, but must stay on one line
+const oneLine = (s) => sanitize(s).replace(/[\r\n]+/g, ' ');
+
+/* ─── Event date helpers ───
+   Inputs come from <input type="datetime-local"> ("2026-12-24T19:30") or
+   <input type="date"> ("2026-12-24"). Times are written without a time zone
+   ("floating"), so the phone shows them in its own local time. */
+const pad2 = (n) => String(n).padStart(2, '0');
+
+export const parseLocalDateTime = (v) => {
+  const m = typeof v === 'string' && v.match(/^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}))?/);
+  if (!m) return null;
+  const [, y, mo, d, h = '00', mi = '00'] = m;
+  const date = new Date(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi));
+  return Number.isNaN(date.getTime()) ? null : date;
+};
+
+const icsDateTime = (date) => `${date.getFullYear()}${pad2(date.getMonth() + 1)}${pad2(date.getDate())}T${pad2(date.getHours())}${pad2(date.getMinutes())}00`;
+const icsDate = (date) => `${date.getFullYear()}${pad2(date.getMonth() + 1)}${pad2(date.getDate())}`;
+
+export const getEventTimes = (d) => {
+  const start = parseLocalDateTime(d.eventStart);
+  if (!start) return null;
+  if (d.eventAllDay) {
+    const startDay = new Date(start.getFullYear(), start.getMonth(), start.getDate());
+    const endInput = parseLocalDateTime(d.eventEnd);
+    const lastDay = endInput && endInput >= startDay
+      ? new Date(endInput.getFullYear(), endInput.getMonth(), endInput.getDate())
+      : startDay;
+    // All-day DTEND is exclusive: the day after the last day
+    const endExclusive = new Date(lastDay.getFullYear(), lastDay.getMonth(), lastDay.getDate() + 1);
+    return { allDay: true, start: startDay, end: endExclusive };
+  }
+  const endInput = parseLocalDateTime(d.eventEnd);
+  const end = endInput && endInput > start ? endInput : new Date(start.getTime() + 60 * 60 * 1000);
+  return { allDay: false, start, end, endDefaulted: !endInput };
+};
+
+/* ─── Crypto amount helpers ─── */
+const CRYPTO_DECIMALS = { bitcoin: 8, litecoin: 8, ethereum: 18 };
+
+// "0.0015" → "1500000000000000" (wei) without floating-point rounding
+export const decimalToUnits = (amount, decimals) => {
+  const m = String(amount).trim().match(/^(\d*)(?:\.(\d*))?$/);
+  if (!m || (!m[1] && !m[2])) return null;
+  const frac = (m[2] || '');
+  if (frac.length > decimals) return null;
+  const units = BigInt((m[1] || '0') + frac.padEnd(decimals, '0'));
+  return units.toString();
+};
+
+export const checkCryptoAmount = (coin, amount) => {
+  const a = String(amount || '').trim();
+  if (!a) return { ok: true, value: '' };
+  const decimals = CRYPTO_DECIMALS[coin] ?? 8;
+  const units = decimalToUnits(a, decimals);
+  if (units === null) return { ok: false, message: `Amount must be a number with at most ${decimals} decimals` };
+  if (units === '0') return { ok: false, message: 'Amount must be more than 0' };
+  return { ok: true, value: a, units };
 };
 
 /* ─── Formatters ─── */
@@ -69,35 +237,39 @@ export const FORMATTERS = {
   },
 
   vcard: (d) => {
+    const e = escapeCardText;
+    const fullName = [sanitize(d.firstName), sanitize(d.lastName)].filter(Boolean).join(' ');
     const lines = [
       'BEGIN:VCARD', 'VERSION:3.0',
-      `N:${sanitize(d.lastName)};${sanitize(d.firstName)};;;`,
-      `FN:${((sanitize(d.firstName) + ' ' + sanitize(d.lastName))).trim()}`,
+      `N:${e(d.lastName)};${e(d.firstName)};;;`,
+      `FN:${e(fullName)}`,
     ];
-    if (d.company) lines.push(`ORG:${sanitize(d.company)}`);
-    if (d.jobTitle) lines.push(`TITLE:${sanitize(d.jobTitle)}`);
-    if (d.workPhone) lines.push(`TEL;TYPE=work,voice:${sanitize(d.workPhone)}`);
-    if (d.cellPhone) lines.push(`TEL;TYPE=cell,voice:${sanitize(d.cellPhone)}`);
-    if (d.email) lines.push(`EMAIL;TYPE=work,internet:${sanitize(d.email)}`);
-    if (d.website) lines.push(`URL:${sanitizeUrl(d.website)}`);
+    if (sanitize(d.company)) lines.push(`ORG:${e(d.company)}`);
+    if (sanitize(d.jobTitle)) lines.push(`TITLE:${e(d.jobTitle)}`);
+    if (sanitize(d.workPhone)) lines.push(`TEL;TYPE=work,voice:${oneLine(d.workPhone)}`);
+    if (sanitize(d.cellPhone)) lines.push(`TEL;TYPE=cell,voice:${oneLine(d.cellPhone)}`);
+    if (sanitize(d.email)) lines.push(`EMAIL;TYPE=work,internet:${oneLine(d.email)}`);
+    if (sanitizeUrl(d.website)) lines.push(`URL:${oneLine(sanitizeUrl(d.website))}`);
     if (d.street || d.city || d.state || d.zip || d.country) {
-      lines.push(`ADR;TYPE=work:;;${sanitize(d.street)};${sanitize(d.city)};${sanitize(d.state)};${sanitize(d.zip)};${sanitize(d.country)}`);
+      lines.push(`ADR;TYPE=work:;;${e(d.street)};${e(d.city)};${e(d.state)};${e(d.zip)};${e(d.country)}`);
     }
     lines.push('END:VCARD');
-    return lines.filter(Boolean).join('\n');
+    // vCard lines end with CRLF
+    return lines.join('\r\n');
   },
 
   appstore: (d) => {
-    const ios = sanitizeUrl(d.iosUrl);
-    const android = sanitizeUrl(d.androidUrl);
+    const ios = safeHttpUrl(d.iosUrl);
+    const android = safeHttpUrl(d.androidUrl);
     if (ios && android) {
-      const html = `<!doctype html><meta name=viewport content="width=device-width"><script>
-var u=navigator.userAgent;
-if(/android/i.test(u))location.replace(${JSON.stringify(android)});
-else if(/iphone|ipad|ipod/i.test(u))location.replace(${JSON.stringify(ios)});
-else document.write('<h3>Open on mobile</h3><p><a href=${JSON.stringify(ios)}>iOS</a> · <a href=${JSON.stringify(android)}>Android</a></p>');
-</script>`;
-      return 'data:text/html;charset=utf-8,' + encodeURIComponent(html);
+      // Phone cameras and browsers refuse to open data: URLs, so the smart
+      // redirect lives on this site instead (#app: route, see AppRedirect).
+      try {
+        return `${appBaseUrl()}/#app:${encodeB64Json({ i: ios, a: android })}`;
+      } catch (e) {
+        console.error('App link encoding failed:', e);
+        return ios;
+      }
     }
     return ios || android || 'https://apps.apple.com';
   },
@@ -106,47 +278,50 @@ else document.write('<h3>Open on mobile</h3><p><a href=${JSON.stringify(ios)}>iO
     const addr = sanitize(d.address).trim();
     const amt = sanitize(d.amount).trim();
     if (!addr) return '';
-    if (d.coin === 'ethereum') return `ethereum:${addr}${amt ? `?value=${amt}` : ''}`;
-    return `${d.coin}:${addr}${amt ? `?amount=${amt}` : ''}`;
+    const amount = checkCryptoAmount(d.coin, amt);
+    if (d.coin === 'ethereum') {
+      // EIP-681: value is in wei (1 ETH = 10^18 wei)
+      return `ethereum:${addr}${amount.ok && amount.units ? `?value=${amount.units}` : ''}`;
+    }
+    // BIP-21 (Bitcoin / Litecoin): amount is in whole coins
+    return `${d.coin}:${addr}${amount.ok && amount.value ? `?amount=${amount.value}` : ''}`;
   },
 
+  // Compact VEVENT, the format phone cameras and QR scanners recognise as an event
   event: (d) => {
-    const lines = [
-      'BEGIN:VCALENDAR', 'VERSION:2.0', 'BEGIN:VEVENT',
-      `SUMMARY:${sanitize(d.summary) || 'New Event'}`,
-    ];
-    if (d.location) lines.push(`LOCATION:${sanitize(d.location)}`);
-    if (d.description) lines.push(`DESCRIPTION:${sanitize(d.description)}`);
-    lines.push('END:VEVENT', 'END:VCALENDAR');
-    return lines.filter(Boolean).join('\n');
+    const lines = ['BEGIN:VEVENT', `SUMMARY:${escapeCardText(d.summary) || 'New Event'}`];
+    const t = getEventTimes(d);
+    if (t?.allDay) {
+      lines.push(`DTSTART;VALUE=DATE:${icsDate(t.start)}`, `DTEND;VALUE=DATE:${icsDate(t.end)}`);
+    } else if (t) {
+      lines.push(`DTSTART:${icsDateTime(t.start)}`, `DTEND:${icsDateTime(t.end)}`);
+    }
+    if (sanitize(d.location)) lines.push(`LOCATION:${escapeCardText(d.location)}`);
+    if (sanitize(d.description)) lines.push(`DESCRIPTION:${escapeCardText(d.description)}`);
+    lines.push('END:VEVENT');
+    return lines.join('\r\n');
   },
 
-  // FIXED: Social profile formatter - uses modern encoding, no deprecated APIs
+  // Social profile page. Everything the bio page shows travels inside the QR link
+  // itself, so it works on any phone. The photo is a public image link (an
+  // uploaded photo would only exist in the creator's own browser).
   social: (d) => {
-    // FIXED: Don't embed avatar base64 in QR - store separately, reference by key
-    const avatarKey = d.socialAvatar ? storeAvatar(d.socialAvatar) : '';
-
     const payload = {
       n: sanitize(d.socialName),
       b: sanitize(d.socialBio),
-      fb: sanitizeUrl(d.socialFacebook),
+      fb: safeHttpUrl(d.socialFacebook),
       wa: sanitize(d.socialWhatsapp),
       ig: sanitize(d.socialInstagram),
       x: sanitize(d.socialTwitter),
-      in: sanitizeUrl(d.socialLinkedin),
-      yt: sanitizeUrl(d.socialYoutube),
-      av: avatarKey, // Store key, not image data
+      in: safeHttpUrl(d.socialLinkedin),
+      yt: safeHttpUrl(d.socialYoutube),
+      av: safeHttpUrl(d.socialAvatarUrl),
     };
+    // Drop empty fields to keep the QR code small
+    Object.keys(payload).forEach((k) => { if (!payload[k]) delete payload[k]; });
 
     try {
-      const jsonStr = JSON.stringify(payload);
-      const encoder = new TextEncoder();
-      const bytes = encoder.encode(jsonStr);
-      const base64 = btoa(String.fromCharCode(...bytes));
-      const base = typeof window !== 'undefined'
-        ? `${window.location.origin}${window.location.pathname.replace(/\/$/, '')}`
-        : '';
-      return `${base}/#bio:${base64}`;
+      return `${appBaseUrl()}/#bio:${encodeB64Json(payload)}`;
     } catch (e) {
       console.error('Social encoding failed:', e);
       return '';
@@ -200,16 +375,17 @@ export const validate = {
   crypto: (d) => {
     if (!d.address) return { state: 'idle', message: 'Enter a wallet address' };
     const re = d.coin === 'ethereum' ? RE.eth : d.coin === 'litecoin' ? RE.ltc : RE.btc;
-    return re.test(d.address)
-      ? { state: 'valid', message: `Valid ${d.coin} address` }
-      : { state: 'invalid', message: `Not a recognised ${d.coin} address` };
+    if (!re.test(d.address.trim())) return { state: 'invalid', message: `Not a recognised ${d.coin} address` };
+    const amount = checkCryptoAmount(d.coin, d.amount);
+    if (!amount.ok) return { state: 'invalid', message: amount.message };
+    return { state: 'valid', message: `Valid ${d.coin} address` };
   },
 
   appstore: (d) => {
     const ios = d.iosUrl?.trim(), android = d.androidUrl?.trim();
     if (!ios && !android) return { state: 'idle', message: 'Add at least one store link' };
     for (const link of [ios, android].filter(Boolean)) {
-      try { new URL(link); } catch { return { state: 'invalid', message: 'Invalid store URL' }; }
+      if (!safeHttpUrl(link)) return { state: 'invalid', message: 'Store links must start with https://' };
     }
     return {
       state: 'valid',
@@ -217,9 +393,18 @@ export const validate = {
     };
   },
 
-  event: (d) => d.summary
-    ? { state: 'valid', message: 'Event ready' }
-    : { state: 'idle', message: 'Add an event title' },
+  event: (d) => {
+    if (!d.summary) return { state: 'idle', message: 'Add an event title' };
+    if (!d.eventStart) return { state: 'idle', message: 'Add a start date' };
+    const start = parseLocalDateTime(d.eventStart);
+    if (!start) return { state: 'invalid', message: 'Start date is not valid' };
+    const end = parseLocalDateTime(d.eventEnd);
+    if (d.eventEnd && !end) return { state: 'invalid', message: 'End date is not valid' };
+    if (end && (d.eventAllDay ? end < new Date(start.getFullYear(), start.getMonth(), start.getDate()) : end <= start)) {
+      return { state: 'invalid', message: 'End must be after the start' };
+    }
+    return { state: 'valid', message: d.eventEnd ? 'Event ready' : 'Event ready (1 hour long)' };
+  },
 
   text: (d) => d.text
     ? { state: 'valid', message: `${d.text.length} characters` }
@@ -360,6 +545,20 @@ export const encodeState = (state) => {
 
 export const decodeState = (hash) => {
   try { return JSON.parse(decodeURIComponent(atob(hash))); } catch { return null; }
+};
+
+/* Merge a saved/shared snapshot onto the defaults, keeping only known keys with
+   the expected primitive types. Stops a shared link or old history entry from
+   injecting unexpected fields (or dropping required ones). */
+export const mergeKnown = (defaults, incoming) => {
+  const out = { ...defaults };
+  if (!incoming || typeof incoming !== 'object') return out;
+  for (const key of Object.keys(defaults)) {
+    const v = incoming[key];
+    if (v === undefined || v === null) continue;
+    if (typeof v === typeof defaults[key]) out[key] = v;
+  }
+  return out;
 };
 
 /* ─── SHA-256 Hashing & NFC Normalization ─── */
@@ -521,95 +720,15 @@ export async function compressLogo(file) {
   return { dataUrl, width, height };
 }
 
-/* ─── Avatar Processing & Storage (512px High-DPI Engine) ─── */
-export const MAX_AVATAR_BLOB_SIZE = 400000; // 400KB limit for stored avatars
-
-export const compressAvatar = (file, targetSize = 512, initialQuality = 0.88) => {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const img = new Image();
-      img.onload = () => {
-        const render = (dim, qual) => {
-          const canvas = document.createElement('canvas');
-          canvas.width = dim;
-          canvas.height = dim;
-          const ctx = canvas.getContext('2d');
-          ctx.imageSmoothingEnabled = true;
-          ctx.imageSmoothingQuality = 'high';
-
-          const size = Math.min(img.width, img.height);
-          const x = (img.width - size) / 2;
-          const y = (img.height - size) / 2;
-          ctx.drawImage(img, x, y, size, size, 0, 0, dim, dim);
-          return canvas.toDataURL('image/jpeg', qual);
-        };
-
-        // Iterative quality reduction loop to guarantee size <= MAX_AVATAR_BLOB_SIZE
-        const qualities = [initialQuality, 0.75, 0.60, 0.45];
-        let result = '';
-
-        for (const q of qualities) {
-          result = render(targetSize, q);
-          if (result.length <= MAX_AVATAR_BLOB_SIZE) {
-            resolve(result);
-            return;
-          }
-        }
-
-        // Fallback to 384px if still oversized
-        for (const q of [0.75, 0.60, 0.45]) {
-          result = render(384, q);
-          if (result.length <= MAX_AVATAR_BLOB_SIZE) {
-            resolve(result);
-            return;
-          }
-        }
-
-        resolve(result);
-      };
-      img.onerror = reject;
-      img.src = e.target.result;
-    };
-    reader.onerror = reject;
-    reader.readAsDataURL(file);
-  });
-};
-
-const AVATAR_PREFIX = 'qr:avatar:';
-
-export const storeAvatar = (base64Image) => {
-  if (!base64Image || base64Image.length > MAX_AVATAR_BLOB_SIZE * 1.5) {
-    console.warn('Avatar too large, skipping storage');
-    return '';
-  }
-  const key = uid();
+/* ─── Legacy avatar cleanup ───
+   Older versions saved uploaded avatars in localStorage under qr:avatar:*
+   (a new copy on every edit). Remove them so they stop filling the quota. */
+export const clearLegacyAvatars = () => {
   try {
-    localStorage.setItem(AVATAR_PREFIX + key, base64Image);
-    return key;
-  } catch (e) {
-    console.error('Failed to store avatar:', e);
-    return '';
-  }
-};
-
-export const getAvatar = (key) => {
-  if (!key) return '';
-  try {
-    return localStorage.getItem(AVATAR_PREFIX + key) || '';
-  } catch {
-    return '';
-  }
-};
-
-export const clearOldAvatars = () => {
-  try {
-    const keys = Object.keys(localStorage).filter(k => k.startsWith(AVATAR_PREFIX));
-    // Keep only last 10 avatars
-    if (keys.length > 10) {
-      keys.slice(0, keys.length - 10).forEach(k => localStorage.removeItem(k));
-    }
-  } catch { /* ignore */ }
+    Object.keys(localStorage)
+      .filter((k) => k.startsWith('qr:avatar:'))
+      .forEach((k) => localStorage.removeItem(k));
+  } catch { /* storage unavailable */ }
 };
 
 /* ─── WCAG Contrast Ratio Calculation ─── */
@@ -646,12 +765,16 @@ export function getContrastRatio(hex1, hex2) {
 }
 
 /* ─── Quiet-Zone Safe Threshold Calculation (Minimum 4 modules) ─── */
-export function getQuietZoneThreshold(qrInstance, designSize) {
+// modules: 4 is the ISO recommendation; phone cameras read reliably from 2
+export function getQuietZoneThreshold(qrInstance, designSize, modules = 4) {
   if (!qrInstance || !designSize) return 0;
-  const moduleCount = qrInstance._qrCode?.getModuleCount?.() ?? qrInstance._qr?.moduleCount ?? 0;
+  // qr-code-styling keeps its qrcode-generator matrix on `_qr`
+  const moduleCount = qrInstance._qr?.getModuleCount?.()
+    ?? qrInstance._qrCode?.getModuleCount?.()
+    ?? 0;
   if (!moduleCount || moduleCount === 0) return 0;
   const moduleSize = designSize / moduleCount;
-  return Math.ceil(4 * moduleSize);
+  return Math.ceil(modules * moduleSize);
 }
 
 /**
